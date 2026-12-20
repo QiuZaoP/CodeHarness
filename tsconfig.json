@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "outDir": "dist",
+    "outDir": "dist-backend",
     "rootDir": ".",
     "strict": true,
     "esModuleInterop": true,
@@ -19,5 +19,5 @@
     "backend/test/**/*.ts",
     "vitest.backend.config.ts"
   ],
-  "exclude": ["node_modules", "dist", "src"]
+  "exclude": ["node_modules", "dist", "dist-backend", "src"]
 }

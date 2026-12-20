@@ -5,6 +5,7 @@ import type {
   BackendProject,
   BackendSession,
   BackendTask,
+  BackendTaskReport,
   CodeFile,
   DiffHunk,
   FileChange,
@@ -229,7 +230,10 @@ function mapBackendTask(task: BackendTask): WorkspaceSnapshot['task'] {
 export function createWorkspaceApi(apiBaseUrl = configuredApiBaseUrl) {
   const useMock = !apiBaseUrl;
 
-  async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  async function requestWithMeta<T>(
+    path: string,
+    init?: RequestInit
+  ): Promise<{ data: T; headers: Headers }> {
     if (useMock) {
       throw new Error(`Mock request was not handled: ${path}`);
     }
@@ -264,10 +268,15 @@ export function createWorkspaceApi(apiBaseUrl = configuredApiBaseUrl) {
       throw new Error(body?.error?.code ? `${body.error.code}: ${message}` : message);
     }
 
-    return response.json() as Promise<T>;
+    return { data: (await response.json()) as T, headers: response.headers };
+  }
+
+  async function request<T>(path: string, init?: RequestInit): Promise<T> {
+    return (await requestWithMeta<T>(path, init)).data;
   }
 
   return {
+    isLiveBackend: !useMock,
     async getSnapshot(preferredProjectId?: string): Promise<WorkspaceSnapshot> {
       if (useMock) {
         await delay(180);
@@ -388,11 +397,14 @@ export function createWorkspaceApi(apiBaseUrl = configuredApiBaseUrl) {
         };
       }
 
-      const project = await request<BackendProject>('/api/v1/projects', {
+      const { data: project, headers } = await requestWithMeta<BackendProject>('/api/v1/projects', {
         method: 'POST',
         body: JSON.stringify({ name: projectNameFromPath(path), sourcePath: path })
       });
-      return mapBackendProject(project, path);
+      const indexDegraded =
+        headers.get('x-index-degraded') === 'true' ||
+        headers.get('x-index-mode') === 'text-fallback';
+      return { ...mapBackendProject(project, path), indexDegraded };
     },
 
     async getProjectFile(projectId: string, filePath: string): Promise<CodeFile> {
@@ -463,7 +475,8 @@ export function createWorkspaceApi(apiBaseUrl = configuredApiBaseUrl) {
     async sendMessage(
       sessionId: string,
       projectId: string,
-      content: string
+      content: string,
+      options?: { modelConsentConfirmed?: boolean }
     ): Promise<{ message: Message; task?: BackendTask }> {
       if (useMock) {
         await delay(520);
@@ -485,14 +498,55 @@ export function createWorkspaceApi(apiBaseUrl = configuredApiBaseUrl) {
           body: JSON.stringify({ content })
         }
       );
+      const taskHeaders = options?.modelConsentConfirmed
+        ? { 'x-model-consent': 'confirmed' }
+        : undefined;
       const task = await request<BackendTask>('/api/v1/tasks', {
         method: 'POST',
+        ...(taskHeaders ? { headers: taskHeaders } : {}),
         body: JSON.stringify({ projectId, sessionId, goal: content })
       });
       return {
         task,
         message: mapBackendMessage(persistedMessage)
       };
+    },
+
+    async getReport(taskId: string): Promise<BackendTaskReport> {
+      if (useMock) {
+        await delay(100);
+        return {
+          taskId,
+          status: initialSnapshot.task.status,
+          summary: `${initialSnapshot.changes.length} file change(s), 1 verification result(s)`,
+          changes: initialSnapshot.changes.map((change) => ({
+            id: change.id,
+            taskId: change.taskId,
+            path: change.path,
+            status: change.status.toUpperCase() as BackendFileChange['status'],
+            additions: change.additions,
+            deletions: change.deletions,
+            patch: '',
+            decision: change.decision.toUpperCase() as BackendFileChange['decision'],
+            version: change.version
+          })),
+          verifications: [
+            {
+              id: 'mock-verification-1',
+              taskId,
+              command: 'npm test -- login.test.ts',
+              status: 'PASSED',
+              exitCode: 0,
+              outputSummary: '所有登录回归测试已通过'
+            }
+          ],
+          risks: initialSnapshot.changes.some((change) => change.decision === 'pending')
+            ? ['仍有文件变更待审阅']
+            : [],
+          generatedAt: new Date().toISOString()
+        };
+      }
+      return request<BackendTaskReport>(`/api/v1/tasks/${encodeURIComponent(taskId)}/report`);
     },
 
     async runTask(taskId: string): Promise<BackendTask | undefined> {

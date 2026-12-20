@@ -1,14 +1,19 @@
-import { ArrowUp, AtSign, CircleStop, Paperclip, WandSparkles } from 'lucide-react';
+import { ArrowUp, AtSign, CircleStop, Paperclip, ShieldCheck, WandSparkles } from 'lucide-react';
 import { type ChangeEvent, type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { workspaceApi } from '../services/api';
 import { useWorkspace } from '../state/WorkspaceContext';
 import { IconButton } from './IconButton';
+import { Modal } from './Modal';
 
 export function Composer() {
-  const { sendMessage, snapshot, controlTask } = useWorkspace();
+  const { sendMessage, snapshot, controlTask, modelConsentConfirmed, confirmModelConsent } =
+    useWorkspace();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [sending, setSending] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [referenceOpen, setReferenceOpen] = useState(false);
+  const [pendingConsentMessage, setPendingConsentMessage] = useState<string | null>(null);
+  const [disclosureOpen, setDisclosureOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const attachmentRef = useRef<HTMLInputElement>(null);
 
@@ -29,14 +34,12 @@ export function Composer() {
 
   if (!snapshot) return null;
 
-  const submit = async () => {
-    if (!value.trim() || sending || !activeSessionId) return;
-    const message = value;
+  const performSubmit = async (message: string, consentConfirmed: boolean) => {
     setSubmitError(null);
     setDrafts((current) => ({ ...current, [activeSessionId]: '' }));
     setSending(true);
     try {
-      await sendMessage(message);
+      await sendMessage(message, { modelConsentConfirmed: consentConfirmed });
     } catch (error) {
       setSubmitError(error instanceof Error ? error.message : 'Message could not be sent.');
       setDrafts((current) => ({ ...current, [activeSessionId]: message }));
@@ -44,6 +47,16 @@ export function Composer() {
       setSending(false);
       textareaRef.current?.focus();
     }
+  };
+
+  const submit = async () => {
+    if (!value.trim() || sending || !activeSessionId) return;
+    if (workspaceApi.isLiveBackend && !modelConsentConfirmed) {
+      setPendingConsentMessage(value);
+      setDisclosureOpen(true);
+      return;
+    }
+    await performSubmit(value, modelConsentConfirmed);
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -141,6 +154,14 @@ export function Composer() {
               <WandSparkles size={14} />
               Agent
             </span>
+            <button
+              type="button"
+              className="composer__disclosure-trigger"
+              onClick={() => setDisclosureOpen(true)}
+            >
+              <ShieldCheck size={13} />
+              发送范围
+            </button>
           </div>
           <div className="composer__submit-area">
             {isRunning ? (
@@ -170,6 +191,56 @@ export function Composer() {
           {submitError}
         </div>
       ) : null}
+      <Modal
+        open={disclosureOpen}
+        title="外部模型数据流向告知与发送范围确认"
+        description="首次提交任务前，请确认将向外部模型发送的内容类别与文件范围。"
+        onClose={() => {
+          setDisclosureOpen(false);
+          setPendingConsentMessage(null);
+        }}
+        footer={
+          <>
+            <button
+              className="button button--secondary"
+              onClick={() => {
+                setDisclosureOpen(false);
+                setPendingConsentMessage(null);
+              }}
+            >
+              暂不发送
+            </button>
+            <button
+              className="button button--primary"
+              onClick={() => {
+                const queued = pendingConsentMessage;
+                confirmModelConsent();
+                setDisclosureOpen(false);
+                setPendingConsentMessage(null);
+                if (queued) {
+                  void performSubmit(queued, true);
+                }
+              }}
+            >
+              同意发送
+            </button>
+          </>
+        }
+      >
+        <div className="disclosure-body">
+          <p className="confirmation-copy">
+            外发内容类别：仅发送任务目标、最小化相关代码片段与结构化索引摘要；已自动排除
+            <code>.env</code>、<code>.key</code>、<code>.pem</code> 等敏感凭据文件。
+          </p>
+          <p className="confirmation-copy">
+            发送文件清单与规模：当前项目共 {filePaths.length} 个受管文本文件
+            {filePaths.length > 0
+              ? `（示例：${filePaths.slice(0, 6).join('、')}${filePaths.length > 6 ? ' 等' : ''}）`
+              : ''}
+            。确认前不会向外部模型发送任何请求；原始项目目录在显式应用前始终隔离保护。
+          </p>
+        </div>
+      </Modal>
     </div>
   );
 }

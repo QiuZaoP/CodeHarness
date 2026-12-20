@@ -7,6 +7,7 @@ import TypeScript from 'tree-sitter-typescript';
 import Python from 'tree-sitter-python';
 import Java from 'tree-sitter-java';
 import Go from 'tree-sitter-go';
+import { config } from './config.js';
 import type { AppDatabase } from './db.js';
 
 type SymbolResult = {
@@ -25,7 +26,15 @@ type CallResult = {
   line: number;
   entityType: 'call';
   summary: string;
+  depth?: number;
+  truncated?: boolean;
 };
+
+export interface CallGraphResult {
+  items: CallResult[];
+  truncated: boolean;
+  effectiveMaxDepth: number;
+}
 type SemanticResult = {
   mode: 'vector' | 'lexical';
   items: Array<{
@@ -42,7 +51,32 @@ export interface EmbeddingProvider {
 }
 export type AstParserFactory = (language: string) => Parser;
 
-const ignored = new Set(['.git', 'node_modules', 'dist', 'build', '.data', '__pycache__']);
+const ignored = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'dist-backend',
+  'build',
+  '.data',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.next',
+  'target',
+  'coverage'
+]);
+const MAX_CALL_DEPTH = 10;
+const MAX_CALL_EDGES = 200;
+
+function isSensitiveEntry(name: string): boolean {
+  return (
+    name === '.env' ||
+    name.startsWith('.env.') ||
+    name.endsWith('.pem') ||
+    name.endsWith('.key') ||
+    name.startsWith('.pytest_')
+  );
+}
 const languageByExtension: Record<string, string> = {
   '.py': 'Python',
   '.js': 'JavaScript',
@@ -176,12 +210,8 @@ export class CodeIndexService {
       .all(projectId, `%${query.toLowerCase()}%`, `%${query.toLowerCase()}%`) as SymbolResult[];
   }
 
-  findCallers(projectId: string, callee: string): CallResult[] {
-    return this.database.connection
-      .prepare(
-        "SELECT path,caller,callee,line,'call' AS entityType,COALESCE(caller, '<file>') || ' -> ' || callee AS summary FROM code_calls WHERE project_id = ? AND (lower(callee) = ? OR lower(callee) LIKE ?) ORDER BY path,line"
-      )
-      .all(projectId, callee.toLowerCase(), `%.${callee.toLowerCase()}`) as CallResult[];
+  findCallers(projectId: string, callee: string, maxDepth = 1): CallResult[] {
+    return this.findCallGraph(projectId, callee, 'callers', maxDepth).items;
   }
 
   findReferences(
@@ -201,12 +231,83 @@ export class CodeIndexService {
     }>;
   }
 
-  findCallees(projectId: string, caller: string): CallResult[] {
-    return this.database.connection
-      .prepare(
-        "SELECT path,caller,callee,line,'call' AS entityType,COALESCE(caller, '<file>') || ' -> ' || callee AS summary FROM code_calls WHERE project_id = ? AND (lower(caller) = ? OR lower(caller) LIKE ?) ORDER BY path,line"
-      )
-      .all(projectId, caller.toLowerCase(), `%.${caller.toLowerCase()}`) as CallResult[];
+  findCallees(projectId: string, caller: string, maxDepth = 1): CallResult[] {
+    return this.findCallGraph(projectId, caller, 'callees', maxDepth).items;
+  }
+
+  findCallGraph(
+    projectId: string,
+    symbol: string,
+    direction: 'callers' | 'callees',
+    maxDepth = 1
+  ): CallGraphResult {
+    const requestedDepth = Number.isFinite(maxDepth) ? Math.max(1, Math.floor(maxDepth)) : 1;
+    const effectiveMaxDepth = Math.min(requestedDepth, MAX_CALL_DEPTH);
+    let truncated = requestedDepth > MAX_CALL_DEPTH;
+
+    const queryDirect = (target: string): CallResult[] => {
+      const normalized = target.toLowerCase();
+      if (direction === 'callees') {
+        return this.database.connection
+          .prepare(
+            "SELECT path,caller,callee,line,'call' AS entityType,COALESCE(caller, '<file>') || ' -> ' || callee AS summary FROM code_calls WHERE project_id = ? AND (lower(caller) = ? OR lower(caller) LIKE ?) ORDER BY path,line"
+          )
+          .all(projectId, normalized, `%.${normalized}`) as CallResult[];
+      }
+      return this.database.connection
+        .prepare(
+          "SELECT path,caller,callee,line,'call' AS entityType,COALESCE(caller, '<file>') || ' -> ' || callee AS summary FROM code_calls WHERE project_id = ? AND (lower(callee) = ? OR lower(callee) LIKE ?) ORDER BY path,line"
+        )
+        .all(projectId, normalized, `%.${normalized}`) as CallResult[];
+    };
+
+    const items: CallResult[] = [];
+    const seenEdges = new Set<string>();
+    const visitedSymbols = new Set<string>([symbol.toLowerCase()]);
+    let frontier: string[] = [symbol];
+
+    for (let depth = 1; depth <= effectiveMaxDepth && frontier.length > 0; depth += 1) {
+      const nextFrontier: string[] = [];
+      for (const currentSymbol of frontier) {
+        const edges = queryDirect(currentSymbol);
+        for (const edge of edges) {
+          const edgeKey = `${edge.path}:${edge.line}:${edge.caller ?? ''}:${edge.callee}`;
+          if (seenEdges.has(edgeKey)) continue;
+          if (items.length >= MAX_CALL_EDGES) {
+            truncated = true;
+            break;
+          }
+          seenEdges.add(edgeKey);
+          items.push(requestedDepth > 1 ? { ...edge, depth } : edge);
+          const nextSymbol = direction === 'callees' ? edge.callee : edge.caller;
+          if (nextSymbol) {
+            const normalizedNext = nextSymbol.toLowerCase();
+            if (!visitedSymbols.has(normalizedNext)) {
+              visitedSymbols.add(normalizedNext);
+              nextFrontier.push(nextSymbol);
+            }
+          }
+        }
+        if (items.length >= MAX_CALL_EDGES) break;
+      }
+      if (items.length >= MAX_CALL_EDGES) break;
+      if (depth === effectiveMaxDepth && nextFrontier.length > 0) {
+        const hasDeeper = nextFrontier.some((candidate) =>
+          queryDirect(candidate).some(
+            (edge) =>
+              !seenEdges.has(`${edge.path}:${edge.line}:${edge.caller ?? ''}:${edge.callee}`)
+          )
+        );
+        if (hasDeeper) truncated = true;
+      }
+      frontier = nextFrontier;
+    }
+
+    if (truncated && items.length > 0) {
+      const last = items[items.length - 1]!;
+      items[items.length - 1] = { ...last, truncated: true };
+    }
+    return { items, truncated, effectiveMaxDepth };
   }
 
   searchFiles(
@@ -241,7 +342,12 @@ export class CodeIndexService {
       vectorDimension?: number;
     }>;
     if (this.embeddings && chunks.some((chunk) => chunk.vectorJson)) {
-      const [queryVector] = await this.embeddings.embed([query]);
+      let queryVector: number[] | undefined;
+      try {
+        [queryVector] = await this.embeddings.embed([query]);
+      } catch {
+        queryVector = undefined;
+      }
       if (isVector(queryVector)) {
         const items = chunks
           .flatMap((chunk) => {
@@ -317,13 +423,17 @@ export class CodeIndexService {
     const result: IndexedFile[] = [];
     const walk = async (directory: string): Promise<void> => {
       for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
-        if (ignored.has(entry.name)) continue;
+        if (ignored.has(entry.name) || isSensitiveEntry(entry.name) || entry.isSymbolicLink()) {
+          continue;
+        }
         const absolute = path.join(directory, entry.name);
         if (entry.isDirectory()) await walk(absolute);
         else if (entry.isFile()) {
           const extension = path.extname(entry.name).toLowerCase();
           const language = languageByExtension[extension];
           if (!language) continue;
+          const stats = await fs.stat(absolute).catch(() => undefined);
+          if (!stats || stats.size > config.maxFileBytes) continue;
           const content = await fs.readFile(absolute, 'utf8').catch(() => undefined);
           if (content === undefined) continue;
           result.push({
@@ -347,9 +457,14 @@ export class CodeIndexService {
       )
       .all(projectId) as Array<{ rowid: number; summary: string; content: string }>;
     if (chunks.length === 0) return;
-    const vectors = await this.embeddings.embed(
-      chunks.map((chunk) => `${chunk.summary}\n${chunk.content}`)
-    );
+    let vectors: number[][];
+    try {
+      vectors = await this.embeddings.embed(
+        chunks.map((chunk) => `${chunk.summary}\n${chunk.content}`)
+      );
+    } catch {
+      return;
+    }
     const update = this.database.connection.prepare(
       'UPDATE code_chunks SET vector_json = ?, vector_dimension = ? WHERE rowid = ?'
     );

@@ -16,6 +16,7 @@ Thumbs.db
 # Dependencies and build output
 node_modules/
 dist/
+dist-backend/
 build/
 out/
 target/

@@ -19,6 +19,7 @@ const publicSchemaRoots = [
   'taskCreate',
   'task',
   'fileChange',
+  'paginatedFileChanges',
   'changeDecisionUpdate',
   'verificationResult',
   'taskReport',
@@ -173,6 +174,69 @@ export function createOpenApiDocument(): JsonObject {
           }
         }
       },
+      '/api/v1/projects/{projectId}/symbols': {
+        get: {
+          operationId: 'searchProjectSymbols',
+          parameters: [
+            idParameter('projectId'),
+            { ...parameter('q', 'query', { type: 'string', minLength: 1 }), required: true }
+          ],
+          responses: {
+            200: response('Indexed symbol results', array('indexQueryResult')),
+            ...errors(400, 404, 500)
+          }
+        }
+      },
+      '/api/v1/projects/{projectId}/references': {
+        get: {
+          operationId: 'findProjectReferences',
+          parameters: [
+            idParameter('projectId'),
+            { ...parameter('name', 'query', { type: 'string', minLength: 1 }), required: true }
+          ],
+          responses: {
+            200: response('Symbol reference locations', array('indexQueryResult')),
+            ...errors(400, 404, 500)
+          }
+        }
+      },
+      '/api/v1/projects/{projectId}/calls': {
+        get: {
+          operationId: 'findProjectCalls',
+          parameters: [
+            idParameter('projectId'),
+            { ...parameter('symbol', 'query', { type: 'string', minLength: 1 }), required: true },
+            parameter('direction', 'query', {
+              type: 'string',
+              enum: ['callers', 'callees'],
+              default: 'callers'
+            }),
+            parameter('maxDepth', 'query', {
+              type: 'integer',
+              minimum: 1,
+              maximum: 1000,
+              default: 1
+            })
+          ],
+          responses: {
+            200: response('Call graph edges within depth limit', array('indexQueryResult')),
+            ...errors(400, 404, 500)
+          }
+        }
+      },
+      '/api/v1/projects/{projectId}/semantic-search': {
+        get: {
+          operationId: 'semanticSearchProject',
+          parameters: [
+            idParameter('projectId'),
+            { ...parameter('q', 'query', { type: 'string', minLength: 1 }), required: true }
+          ],
+          responses: {
+            200: response('Semantic or lexical search results', schema('SemanticSearchResult')),
+            ...errors(400, 404, 500)
+          }
+        }
+      },
       '/api/v1/projects/{projectId}/files': {
         get: {
           operationId: 'listProjectFiles',
@@ -275,6 +339,29 @@ export function createOpenApiDocument(): JsonObject {
           }
         }
       },
+      '/api/v2/tasks/{taskId}/changes': {
+        get: {
+          operationId: 'listTaskChangesPaginated',
+          parameters: [
+            idParameter('taskId'),
+            parameter('limit', 'query', {
+              type: 'integer',
+              minimum: 1,
+              maximum: 100,
+              default: 20
+            }),
+            parameter('offset', 'query', {
+              type: 'integer',
+              minimum: 0,
+              default: 0
+            })
+          ],
+          responses: {
+            200: response('Paginated file changes', schema('paginatedFileChanges')),
+            ...errors(400, 404, 500)
+          }
+        }
+      },
       '/api/v1/tasks/{taskId}/changes/{changeId}': {
         patch: {
           operationId: 'decideTaskChange',
@@ -367,11 +454,15 @@ function controlOperation(operationId: string, status: number, description: stri
   };
 }
 
-function writeOpenApi(): void {
+async function writeOpenApi(): Promise<void> {
   const target = path.resolve('schemas/openapi.json');
-  fs.writeFileSync(target, `${JSON.stringify(createOpenApiDocument(), null, 2)}\n`, 'utf8');
+  const raw = `${JSON.stringify(createOpenApiDocument(), null, 2)}\n`;
+  const prettier = await import('prettier');
+  const options = (await prettier.resolveConfig(target)) ?? {};
+  const formatted = await prettier.format(raw, { ...options, filepath: target });
+  fs.writeFileSync(target, formatted, 'utf8');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  writeOpenApi();
+  await writeOpenApi();
 }

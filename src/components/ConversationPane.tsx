@@ -1,11 +1,11 @@
-import { Bot, UserRound } from 'lucide-react';
+import { AlertTriangle, Bot, UserRound, X } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import { useWorkspace } from '../state/WorkspaceContext';
 import { Composer } from './Composer';
 import { TaskProgress } from './TaskProgress';
 
 export function ConversationPane() {
-  const { snapshot } = useWorkspace();
+  const { snapshot, indexFallbackNotice, dismissIndexFallbackNotice } = useWorkspace();
   const scrollRef = useRef<HTMLDivElement>(null);
 
   const activeMessages = snapshot ? snapshot.messages[snapshot.activeSessionId] || [] : [];
@@ -33,6 +33,21 @@ export function ConversationPane() {
           <span>{snapshot.task.status === 'PAUSED' ? '已暂停' : '工作区任务'}</span>
         </div>
       </header>
+
+      {indexFallbackNotice ? (
+        <div className="index-fallback-banner" role="status">
+          <AlertTriangle size={15} />
+          <span>{indexFallbackNotice}</span>
+          <button
+            type="button"
+            className="index-fallback-banner__close"
+            aria-label="关闭降级提示"
+            onClick={dismissIndexFallbackNotice}
+          >
+            <X size={14} />
+          </button>
+        </div>
+      ) : null}
 
       <div className="conversation-scroll" ref={scrollRef}>
         <div className="conversation-content">

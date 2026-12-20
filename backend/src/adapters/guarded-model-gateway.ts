@@ -19,6 +19,13 @@ export class GuardedModelGateway implements ModelGateway {
     private readonly timeoutMs: number
   ) {}
 
+  get routeInfo(): { provider: string; model: string } | undefined {
+    const candidate = this.inner as ModelGateway & {
+      chatRouteInfo?: { provider: string; model: string };
+    };
+    return candidate.chatRouteInfo;
+  }
+
   decide(
     request: DecisionRequest,
     signal: AbortSignal,

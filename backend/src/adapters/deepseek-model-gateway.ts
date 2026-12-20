@@ -114,6 +114,18 @@ export class DeepSeekModelGateway implements ModelGateway {
     return new DeepSeekModelGateway(loadGatewayConfig(environment), options);
   }
 
+  get hasEmbeddingRoute(): boolean {
+    return Boolean(this.embeddingProvider && this.config.embedding);
+  }
+
+  get chatRouteInfo(): { provider: string; model: string } {
+    return { provider: this.config.chat.provider, model: this.config.chat.model };
+  }
+
+  get summaryRouteInfo(): { provider: string; model: string } {
+    return { provider: this.config.summary.provider, model: this.config.summary.model };
+  }
+
   async decide(
     request: DecisionRequest,
     signal: AbortSignal,

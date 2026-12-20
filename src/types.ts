@@ -6,6 +6,7 @@ export type Project = {
   language: string;
   indexedFiles: number;
   lastOpened: string;
+  indexDegraded?: boolean;
 };
 
 export type Session = {
@@ -42,6 +43,34 @@ export type TaskStep = {
   status: 'completed' | 'active' | 'pending';
 };
 
+export type BackendVerificationResult = {
+  id?: string;
+  taskId?: string;
+  command?: string;
+  status: 'PASSED' | 'FAILED' | 'ERROR' | 'SKIPPED';
+  exitCode?: number;
+  outputSummary?: string;
+  failureCategory?: 'CODE' | 'TEST' | 'ENVIRONMENT' | 'BASELINE';
+  createdAt?: string;
+};
+
+export type BackendTaskReport = {
+  taskId: string;
+  status: TaskRun['status'];
+  summary?: string;
+  plan?: BackendPlan;
+  changes: BackendFileChange[];
+  verifications: BackendVerificationResult[];
+  toolCalls?: Array<{
+    id: string;
+    stepId?: string;
+    name: string;
+    status: string;
+  }>;
+  risks?: string[];
+  generatedAt?: string;
+};
+
 export type TaskRun = {
   id: string;
   status:
@@ -60,6 +89,9 @@ export type TaskRun = {
   elapsed: string;
   model: string;
   stopReason?: string;
+  failureCode?: string;
+  requestId?: string;
+  verifications?: BackendVerificationResult[];
   steps: TaskStep[];
   toolCalls: ToolCall[];
 };

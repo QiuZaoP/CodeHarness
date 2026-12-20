@@ -96,9 +96,18 @@ export function buildApp(dependencies: AppDependencies = {}): FastifyInstance {
   const database = dependencies.database ?? new AppDatabase();
   const workspaceManager = dependencies.workspaceManager ?? new WorkspaceManager();
   const broker = new EventBroker();
-  const nativeCodeIndex = new CodeIndexService(database);
-  const tools = dependencies.toolExecutor ?? new ToolExecutor(workspaceManager, nativeCodeIndex);
   const modelGateway = new GuardedModelGateway(configuredModelGateway, config.maxModelTimeoutMs);
+  const embeddingProvider =
+    configuredModelGateway instanceof DeepSeekModelGateway &&
+    configuredModelGateway.hasEmbeddingRoute
+      ? {
+          embed: async (inputs: string[]) =>
+            (await modelGateway.embed({ inputs }, AbortSignal.timeout(config.maxModelTimeoutMs)))
+              .vectors
+        }
+      : undefined;
+  const nativeCodeIndex = new CodeIndexService(database, embeddingProvider);
+  const tools = dependencies.toolExecutor ?? new ToolExecutor(workspaceManager, nativeCodeIndex);
   const textCodeIndex = new TextCodeIndex(
     (projectId) => database.getProject(projectId)?.sourcePath,
     {
@@ -181,7 +190,13 @@ export function buildApp(dependencies: AppDependencies = {}): FastifyInstance {
   app.addSchema(domainSchema);
   app.register(cors, {
     origin: (origin, callback) => callback(null, isAllowedCorsOrigin(origin)),
-    exposedHeaders: ['x-request-id']
+    exposedHeaders: [
+      'x-request-id',
+      'x-index-mode',
+      'x-index-degraded',
+      'x-truncated',
+      'x-effective-max-depth'
+    ]
   });
   app.addHook('onRequest', async (request, reply) => {
     reply.header('x-request-id', request.id);
@@ -269,7 +284,26 @@ export function buildApp(dependencies: AppDependencies = {}): FastifyInstance {
         await workspaceManager.removeProject(id);
         throw error;
       }
-      await nativeCodeIndex.build(id, imported.projectPath);
+      const initialIndexWaitMs = Math.min(config.maxIndexTimeoutMs, 15_000);
+      let indexDegraded = false;
+      const buildPromise = nativeCodeIndex.build(id, imported.sourcePath).catch((error) => {
+        app.log.warn({ err: error, projectId: id }, 'Background code indexing failed');
+      });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const timeoutPromise = new Promise<'timeout'>((resolve) => {
+        timer = setTimeout(() => resolve('timeout'), initialIndexWaitMs);
+        timer.unref();
+      });
+      const outcome = await Promise.race([
+        buildPromise.then(() => 'completed' as const),
+        timeoutPromise
+      ]);
+      if (timer) clearTimeout(timer);
+      if (outcome === 'timeout') {
+        indexDegraded = true;
+      }
+      reply.header('x-index-mode', indexDegraded ? 'text-fallback' : 'structured');
+      reply.header('x-index-degraded', String(indexDegraded));
       return reply.code(201).send(database.getProject(id));
     }
   );
@@ -359,44 +393,91 @@ export function buildApp(dependencies: AppDependencies = {}): FastifyInstance {
   app.get<{
     Params: { projectId: string };
     Querystring: { q: string };
-  }>('/api/v1/projects/:projectId/symbols', async (request) => {
-    if (!database.getProject(request.params.projectId)) {
-      throw new AppError('NOT_FOUND', 'Project not found', request.params, 404);
+  }>(
+    '/api/v1/projects/:projectId/symbols',
+    {
+      schema: {
+        params: domainRef('projectParams'),
+        querystring: domainRef('indexSymbolsQuery'),
+        response: { 200: arrayOf('indexQueryResult'), ...errorResponses }
+      }
+    },
+    async (request) => {
+      if (!database.getProject(request.params.projectId)) {
+        throw new AppError('NOT_FOUND', 'Project not found', request.params, 404);
+      }
+      return nativeCodeIndex.searchSymbols(request.params.projectId, request.query.q);
     }
-    return nativeCodeIndex.searchSymbols(request.params.projectId, request.query.q);
-  });
+  );
 
   app.get<{
     Params: { projectId: string };
     Querystring: { name: string };
-  }>('/api/v1/projects/:projectId/references', async (request) => {
-    if (!database.getProject(request.params.projectId)) {
-      throw new AppError('NOT_FOUND', 'Project not found', request.params, 404);
+  }>(
+    '/api/v1/projects/:projectId/references',
+    {
+      schema: {
+        params: domainRef('projectParams'),
+        querystring: domainRef('indexReferencesQuery'),
+        response: { 200: arrayOf('indexQueryResult'), ...errorResponses }
+      }
+    },
+    async (request) => {
+      if (!database.getProject(request.params.projectId)) {
+        throw new AppError('NOT_FOUND', 'Project not found', request.params, 404);
+      }
+      return nativeCodeIndex.findReferences(request.params.projectId, request.query.name);
     }
-    return nativeCodeIndex.findReferences(request.params.projectId, request.query.name);
-  });
+  );
 
   app.get<{
     Params: { projectId: string };
-    Querystring: { symbol: string; direction?: 'callers' | 'callees' };
-  }>('/api/v1/projects/:projectId/calls', async (request) => {
-    if (!database.getProject(request.params.projectId)) {
-      throw new AppError('NOT_FOUND', 'Project not found', request.params, 404);
+    Querystring: { symbol: string; direction?: 'callers' | 'callees'; maxDepth?: number };
+  }>(
+    '/api/v1/projects/:projectId/calls',
+    {
+      schema: {
+        params: domainRef('projectParams'),
+        querystring: domainRef('indexCallsQuery'),
+        response: { 200: arrayOf('indexQueryResult'), ...errorResponses }
+      }
+    },
+    async (request, reply) => {
+      if (!database.getProject(request.params.projectId)) {
+        throw new AppError('NOT_FOUND', 'Project not found', request.params, 404);
+      }
+      const direction = request.query.direction === 'callees' ? 'callees' : 'callers';
+      const graph = nativeCodeIndex.findCallGraph(
+        request.params.projectId,
+        request.query.symbol,
+        direction,
+        request.query.maxDepth ?? 1
+      );
+      reply.header('x-truncated', String(graph.truncated));
+      reply.header('x-effective-max-depth', String(graph.effectiveMaxDepth));
+      return graph.items;
     }
-    return request.query.direction === 'callees'
-      ? nativeCodeIndex.findCallees(request.params.projectId, request.query.symbol)
-      : nativeCodeIndex.findCallers(request.params.projectId, request.query.symbol);
-  });
+  );
 
   app.get<{
     Params: { projectId: string };
     Querystring: { q: string };
-  }>('/api/v1/projects/:projectId/semantic-search', async (request) => {
-    if (!database.getProject(request.params.projectId)) {
-      throw new AppError('NOT_FOUND', 'Project not found', request.params, 404);
+  }>(
+    '/api/v1/projects/:projectId/semantic-search',
+    {
+      schema: {
+        params: domainRef('projectParams'),
+        querystring: domainRef('indexSemanticQuery'),
+        response: { 200: domainRef('SemanticSearchResult'), ...errorResponses }
+      }
+    },
+    async (request) => {
+      if (!database.getProject(request.params.projectId)) {
+        throw new AppError('NOT_FOUND', 'Project not found', request.params, 404);
+      }
+      return nativeCodeIndex.searchSemantic(request.params.projectId, request.query.q);
     }
-    return nativeCodeIndex.searchSemantic(request.params.projectId, request.query.q);
-  });
+  );
 
   app.post<{ Body: SessionBody }>(
     '/api/v1/sessions',
@@ -502,6 +583,16 @@ export function buildApp(dependencies: AppDependencies = {}): FastifyInstance {
       }
     },
     async (request, reply) => {
+      const requiresConsent =
+        configuredModelGateway instanceof DeepSeekModelGateway && Boolean(request.headers.origin);
+      if (requiresConsent && request.headers['x-model-consent'] !== 'confirmed') {
+        throw new AppError(
+          'FORBIDDEN',
+          '请先确认外部模型数据流向后再提交任务',
+          { consentRequired: true },
+          403
+        );
+      }
       const { projectId, sessionId, goal } = request.body;
       const task = await harness.createTask(projectId, sessionId, goal);
       // Start immediately so a lost client response cannot leave a persisted task in CREATED.
@@ -551,6 +642,33 @@ export function buildApp(dependencies: AppDependencies = {}): FastifyInstance {
       }
     },
     async (request) => harness.getFileChanges(request.params.taskId)
+  );
+
+  app.get<{
+    Params: { taskId: string };
+    Querystring: { limit?: number; offset?: number };
+  }>(
+    '/api/v2/tasks/:taskId/changes',
+    {
+      schema: {
+        params: domainRef('taskParams'),
+        querystring: domainRef('changePageQuery'),
+        response: { 200: domainRef('paginatedFileChanges'), ...errorResponses }
+      }
+    },
+    async (request) => {
+      const allChanges = harness.getFileChanges(request.params.taskId);
+      const limit = request.query.limit ?? 20;
+      const offset = request.query.offset ?? 0;
+      const items = allChanges.slice(offset, offset + limit);
+      return {
+        items,
+        total: allChanges.length,
+        limit,
+        offset,
+        hasMore: offset + items.length < allChanges.length
+      };
+    }
   );
 
   app.patch<{

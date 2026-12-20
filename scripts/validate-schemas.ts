@@ -129,6 +129,10 @@ const expectedPaths = [
   '/api/v1/projects',
   '/api/v1/projects/{projectId}',
   '/api/v1/projects/{projectId}/search',
+  '/api/v1/projects/{projectId}/symbols',
+  '/api/v1/projects/{projectId}/references',
+  '/api/v1/projects/{projectId}/calls',
+  '/api/v1/projects/{projectId}/semantic-search',
   '/api/v1/projects/{projectId}/files',
   '/api/v1/projects/{projectId}/files/{filePath}',
   '/api/v1/sessions',
@@ -137,6 +141,7 @@ const expectedPaths = [
   '/api/v1/tasks',
   '/api/v1/tasks/{taskId}',
   '/api/v1/tasks/{taskId}/changes',
+  '/api/v2/tasks/{taskId}/changes',
   '/api/v1/tasks/{taskId}/changes/{changeId}',
   '/api/v1/tasks/{taskId}/verifications',
   '/api/v1/tasks/{taskId}/report',
@@ -162,6 +167,10 @@ const expectedMethods: Record<string, readonly string[]> = {
   '/api/v1/projects': ['get', 'post'],
   '/api/v1/projects/{projectId}': ['get'],
   '/api/v1/projects/{projectId}/search': ['get'],
+  '/api/v1/projects/{projectId}/symbols': ['get'],
+  '/api/v1/projects/{projectId}/references': ['get'],
+  '/api/v1/projects/{projectId}/calls': ['get'],
+  '/api/v1/projects/{projectId}/semantic-search': ['get'],
   '/api/v1/projects/{projectId}/files': ['get'],
   '/api/v1/projects/{projectId}/files/{filePath}': ['get'],
   '/api/v1/sessions': ['get', 'post'],
@@ -170,6 +179,7 @@ const expectedMethods: Record<string, readonly string[]> = {
   '/api/v1/tasks': ['get', 'post'],
   '/api/v1/tasks/{taskId}': ['get'],
   '/api/v1/tasks/{taskId}/changes': ['get'],
+  '/api/v2/tasks/{taskId}/changes': ['get'],
   '/api/v1/tasks/{taskId}/changes/{changeId}': ['patch'],
   '/api/v1/tasks/{taskId}/verifications': ['get'],
   '/api/v1/tasks/{taskId}/report': ['get'],
@@ -182,6 +192,20 @@ const expectedMethods: Record<string, readonly string[]> = {
   '/api/v1/tasks/{taskId}/rollback': ['post']
 };
 const openapiPaths = objectAt(openapi.paths, 'openapi.paths');
+const appSource = fs.readFileSync(path.resolve('backend/src/app.ts'), 'utf8');
+const registeredRoutes = [
+  ...new Set(
+    [...appSource.matchAll(/'(\/api\/[^']+)'/g)].map((match) =>
+      match[1]!.replaceAll(/:([A-Za-z0-9_]+)/g, '{$1}')
+    )
+  )
+];
+const undocumentedRoutes = registeredRoutes.filter((route) => !(route in openapiPaths));
+if (undocumentedRoutes.length > 0) {
+  throw new Error(
+    `Registered backend routes missing from OpenAPI paths: ${undocumentedRoutes.join(', ')}`
+  );
+}
 for (const [apiPath, methods] of Object.entries(expectedMethods)) {
   const actualMethods = Object.keys(objectAt(openapiPaths[apiPath], `openapi path ${apiPath}`));
   if (JSON.stringify(actualMethods) !== JSON.stringify(methods)) {

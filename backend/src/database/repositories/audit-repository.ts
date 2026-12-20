@@ -63,4 +63,25 @@ export class AuditRepository {
       timestamp: row.timestamp
     }));
   }
+
+  listByTask(taskId: string): StoredAuditRecord[] {
+    const rows = this.database
+      .prepare(
+        'SELECT id, task_id as taskId, actor_id as actorId, action, resource_type as resourceType, resource_id as resourceId, before_json as beforeJson, after_json as afterJson, timestamp FROM audit_records WHERE task_id = ? ORDER BY timestamp, rowid'
+      )
+      .all(taskId) as AuditRow[];
+    return rows.map((row) => ({
+      id: row.id,
+      taskId: row.taskId ?? undefined,
+      actorId: row.actorId ?? undefined,
+      action: row.action,
+      resourceType: row.resourceType,
+      resourceId: row.resourceId,
+      before: row.beforeJson
+        ? parseStoredJson(row.beforeJson, `audit ${row.id} before`)
+        : undefined,
+      after: row.afterJson ? parseStoredJson(row.afterJson, `audit ${row.id} after`) : undefined,
+      timestamp: row.timestamp
+    }));
+  }
 }

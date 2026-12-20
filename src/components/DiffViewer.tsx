@@ -25,6 +25,18 @@ function decisionLabel(decision: FileChange['decision']) {
   return '待审阅';
 }
 
+function describeChangeIntent(change: FileChange): string {
+  const action =
+    change.status === 'added'
+      ? '新增文件'
+      : change.status === 'deleted'
+        ? '删除文件'
+        : change.status === 'renamed'
+          ? '重命名并调整'
+          : '修改文件';
+  return `改动意图：${action} ${change.path}（+${change.additions} / -${change.deletions} 行）。审阅操作仅在任务隔离副本中标记保留或忽略，待全部确认并点击“应用已接受变更”后才会写回原始项目。`;
+}
+
 export function DiffViewer() {
   const { snapshot, decideChange, applyTask, rollbackTask } = useWorkspace();
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -105,6 +117,10 @@ export function DiffViewer() {
         </div>
       </header>
 
+      <div className="diff-isolation-banner" role="note">
+        隔离提示：当前所有变更均位于任务隔离副本中，原始项目原件未被改动；只有全部审阅完成并确认“应用已接受变更”后，已接受文件才会安全写回原始项目。
+      </div>
+
       <div className="diff-files">
         {snapshot.changes.map((change) => {
           const isCollapsed = collapsed.has(change.id);
@@ -165,6 +181,9 @@ export function DiffViewer() {
 
               {!isCollapsed ? (
                 <div className="diff-code-scroll">
+                  <p className="diff-file__intent" role="note">
+                    {describeChangeIntent(change)}
+                  </p>
                   {change.hunks.map((hunk) => (
                     <div className="diff-hunk" key={hunk.id}>
                       <div className="diff-hunk__header">{hunk.header}</div>
@@ -223,8 +242,8 @@ export function DiffViewer() {
       >
         <p className="confirmation-copy">
           {bulkDecision === 'accepted'
-            ? '接受后这些文件将进入可应用状态。'
-            : '拒绝后这些变更不会进入最终结果，仍可逐文件撤销决定。'}
+            ? '接受后这些文件将进入可应用状态；此操作仅更新任务隔离副本中的审阅决定，不会立即写入原始项目原件。'
+            : '拒绝后这些变更不会写回原始项目，且在任务隔离副本中仍可逐文件撤销决定。'}
         </p>
       </Modal>
       <Modal

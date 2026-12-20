@@ -1983,12 +1983,68 @@ export class HarnessRunner {
     request: DecisionRequest,
     signal: AbortSignal
   ): Promise<DecisionResponse> {
-    const response = await this.dependencies.modelGateway.decide(request, signal);
-    const decision = this.normalizeDecision(response.decision);
-    return {
-      ...response,
-      decision: this.advanceRepeatedFileRead(request.runState.taskId, request.runState, decision)
-    };
+    const taskId = request.runState.taskId;
+    const started = performance.now();
+    const routeInfo = (
+      this.dependencies.modelGateway as ModelGateway & {
+        routeInfo?: { provider: string; model: string };
+      }
+    ).routeInfo;
+    try {
+      const response = await this.dependencies.modelGateway.decide(request, signal);
+      const decision = this.normalizeDecision(response.decision);
+      this.dependencies.database.recordAudit({
+        id: randomUUID(),
+        taskId,
+        action: 'model.called',
+        resourceType: 'task',
+        resourceId: taskId,
+        after: {
+          operation: 'decide',
+          provider: response.provider,
+          model: response.model,
+          durationMs: Math.round(response.durationMs),
+          inputTokens: response.usage.inputTokens,
+          outputTokens: response.usage.outputTokens,
+          cost: response.usage.cost ?? 0,
+          decisionType: decision.type,
+          status: 'SUCCEEDED'
+        },
+        timestamp: new Date().toISOString()
+      });
+      return {
+        ...response,
+        decision: this.advanceRepeatedFileRead(taskId, request.runState, decision)
+      };
+    } catch (error) {
+      const errorDetails =
+        error instanceof AppError && typeof error.details === 'object' && error.details !== null
+          ? (error.details as Record<string, unknown>)
+          : {};
+      const errorCategory =
+        typeof errorDetails.category === 'string'
+          ? errorDetails.category
+          : error instanceof AppError
+            ? error.code
+            : 'UNKNOWN';
+      this.dependencies.database.recordAudit({
+        id: randomUUID(),
+        taskId,
+        action: 'model.call_failed',
+        resourceType: 'task',
+        resourceId: taskId,
+        after: {
+          operation: 'decide',
+          provider: routeInfo?.provider ?? 'unknown',
+          model: routeInfo?.model ?? 'unknown',
+          durationMs: Math.round(performance.now() - started),
+          status: 'FAILED',
+          errorCategory
+        },
+        timestamp: new Date().toISOString()
+      });
+      throw error;
+    }
   }
 
   private normalizeDecision(decision: ModelDecision): ModelDecision {

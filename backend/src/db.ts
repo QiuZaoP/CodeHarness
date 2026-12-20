@@ -364,6 +364,14 @@ export class AppDatabase {
     return this.audits.listForResource(resourceType, resourceId);
   }
 
+  getTaskAuditRecords(taskId: string): StoredAuditRecord[] {
+    return this.audits.listByTask(taskId);
+  }
+
+  recordAudit(record: StoredAuditRecord): void {
+    this.writeTransaction(() => this.audits.create(record));
+  }
+
   startToolCall(record: ToolCallRecord, event: TaskEventDraft): TaskEvent {
     return this.writeTransaction(() => {
       this.toolCalls.create(record);

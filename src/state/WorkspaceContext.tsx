@@ -11,6 +11,8 @@ import { workspaceApi } from '../services/api';
 import { workspaceEvents } from '../services/events';
 import type {
   BackendTask,
+  BackendTaskReport,
+  BackendVerificationResult,
   FileChange,
   Message,
   SearchResult,
@@ -19,23 +21,60 @@ import type {
   WorkspaceSnapshot
 } from '../types';
 
+const MODEL_CONSENT_STORAGE_KEY = 'codeharness.model_consent.confirmed';
+const INDEX_FALLBACK_STORAGE_KEY = 'codeharness.index_fallback.notice';
+
+function readStoredFallbackNotice(): { projectId: string; message: string } | null {
+  try {
+    const raw = window.sessionStorage.getItem(INDEX_FALLBACK_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { projectId?: unknown; message?: unknown };
+    if (typeof parsed.projectId === 'string' && typeof parsed.message === 'string') {
+      return { projectId: parsed.projectId, message: parsed.message };
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+  return null;
+}
+
+function writeStoredFallbackNotice(entry: { projectId: string; message: string } | null) {
+  try {
+    if (!entry) {
+      window.sessionStorage.removeItem(INDEX_FALLBACK_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(INDEX_FALLBACK_STORAGE_KEY, JSON.stringify(entry));
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts.
+  }
+}
+
 type WorkspaceContextValue = {
   snapshot: WorkspaceSnapshot | null;
   loading: boolean;
   error: string | null;
-  activePanel: 'code' | 'changes';
+  activePanel: 'code' | 'changes' | 'report';
   activeFileLine: number | null;
   searchOpen: boolean;
   searchQuery: string;
   searchResults: SearchResult[];
+  indexFallbackNotice: string | null;
+  modelConsentConfirmed: boolean;
+  taskReport: BackendTaskReport | null;
+  reportLoading: boolean;
+  reportError: string | null;
   importProject: (path: string) => Promise<void>;
+  dismissIndexFallbackNotice: () => void;
+  confirmModelConsent: () => void;
   selectProject: (projectId: string) => Promise<void>;
   selectSession: (sessionId: string) => Promise<void>;
   createSession: () => void;
-  sendMessage: (content: string) => Promise<void>;
+  sendMessage: (content: string, options?: { modelConsentConfirmed?: boolean }) => Promise<void>;
   openFile: (path: string, line?: number) => Promise<void>;
   closeFile: (path: string) => void;
-  setActivePanel: (panel: 'code' | 'changes') => void;
+  setActivePanel: (panel: 'code' | 'changes' | 'report') => void;
+  loadReport: () => Promise<void>;
   setSearchOpen: (open: boolean) => void;
   setSearchQuery: (query: string) => void;
   runSearch: (query: string) => Promise<void>;
@@ -144,11 +183,22 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
   const [snapshot, setSnapshot] = useState<WorkspaceSnapshot | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [activePanel, setActivePanel] = useState<'code' | 'changes'>('code');
+  const [activePanel, setActivePanel] = useState<'code' | 'changes' | 'report'>('code');
   const [activeFileLine, setActiveFileLine] = useState<number | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<SearchResult[]>([]);
+  const [indexFallbackNotice, setIndexFallbackNotice] = useState<string | null>(null);
+  const [modelConsentConfirmed, setModelConsentConfirmed] = useState<boolean>(() => {
+    try {
+      return window.sessionStorage.getItem(MODEL_CONSENT_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const [taskReport, setTaskReport] = useState<BackendTaskReport | null>(null);
+  const [reportLoading, setReportLoading] = useState(false);
+  const [reportError, setReportError] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -157,6 +207,10 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       .then((nextSnapshot) => {
         if (alive) {
           setSnapshot(nextSnapshot);
+          const stored = readStoredFallbackNotice();
+          if (stored && stored.projectId === nextSnapshot.activeProjectId) {
+            setIndexFallbackNotice(stored.message);
+          }
         }
       })
       .catch((caught: unknown) => {
@@ -203,7 +257,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
             );
           })
           .catch((caught: unknown) => {
-            setError(caught instanceof Error ? caught.message : '浼氳瘽鍔犺浇澶辫触');
+            setError(caught instanceof Error ? caught.message : '会话加载失败');
           });
       } else if (event.type === 'change.updated') {
         void workspaceApi
@@ -255,9 +309,26 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
             task: {
               ...current.task,
               status: nextStatus,
+              requestId:
+                typeof event.payload.requestId === 'string'
+                  ? event.payload.requestId
+                  : current.task.requestId,
+              failureCode:
+                typeof event.payload.code === 'string'
+                  ? event.payload.code
+                  : ['task.resumed', 'task.completed', 'task.applied'].includes(event.type)
+                    ? undefined
+                    : current.task.failureCode,
               stopReason:
-                event.type === 'task.waiting_user'
-                  ? String(event.payload.message || 'Task is waiting for user input.')
+                event.type === 'task.waiting_user' ||
+                event.type === 'task.failed' ||
+                event.type === 'task.paused'
+                  ? typeof event.payload.message === 'string' && event.payload.message.trim()
+                    ? event.payload.message
+                    : current.task.stopReason ||
+                      (event.type === 'task.waiting_user'
+                        ? 'Task is waiting for user input.'
+                        : undefined)
                   : ['task.resumed', 'task.completed', 'task.applied'].includes(event.type)
                     ? undefined
                     : current.task.stopReason
@@ -308,6 +379,21 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
           };
         }
 
+        if (event.type === 'verification.completed') {
+          const verification = event.payload.verification as BackendVerificationResult | undefined;
+          if (!verification || !verification.status) {
+            return current;
+          }
+          const existing = current.task.verifications || [];
+          return {
+            ...current,
+            task: {
+              ...current.task,
+              verifications: [...existing, verification]
+            }
+          };
+        }
+
         if (event.type === 'tool.started' || event.type === 'tool.completed') {
           const toolName = String(event.payload.toolName || 'tool');
           const toolId = `event-tool-${event.id}`;
@@ -350,8 +436,55 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  const loadReport = useCallback(async () => {
+    const activeTaskId = snapshot?.task.id;
+    if (!activeTaskId) {
+      setTaskReport(null);
+      return;
+    }
+    setReportLoading(true);
+    setReportError(null);
+    try {
+      const report = await workspaceApi.getReport(activeTaskId);
+      setTaskReport(report);
+    } catch (caught: unknown) {
+      setReportError(caught instanceof Error ? caught.message : '验证报告加载失败');
+    } finally {
+      setReportLoading(false);
+    }
+  }, [snapshot?.task.id]);
+
+  useEffect(() => {
+    if (activePanel === 'report' && taskId) {
+      void loadReport();
+    }
+  }, [activePanel, loadReport, taskId]);
+
+  const dismissIndexFallbackNotice = useCallback(() => {
+    setIndexFallbackNotice(null);
+    writeStoredFallbackNotice(null);
+  }, []);
+
+  const confirmModelConsent = useCallback(() => {
+    setModelConsentConfirmed(true);
+    try {
+      window.sessionStorage.setItem(MODEL_CONSENT_STORAGE_KEY, 'true');
+    } catch {
+      // Ignore storage failures in restricted contexts.
+    }
+  }, []);
+
   const importProject = useCallback(async (path: string) => {
     const project = await workspaceApi.importProject(path);
+    if (project.indexDegraded) {
+      const notice =
+        '结构化索引构建耗时较长，已自动降级为文本检索模式。项目文件已成功导入，可直接浏览与全文搜索，后台索引完成后将自动生效。';
+      setIndexFallbackNotice(notice);
+      writeStoredFallbackNotice({ projectId: project.id, message: notice });
+    } else {
+      setIndexFallbackNotice(null);
+      writeStoredFallbackNotice(null);
+    }
     setLoading(true);
     try {
       setSnapshot(await workspaceApi.getSnapshot(project.id));
@@ -443,7 +576,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
   }, [snapshot?.activeProjectId]);
 
   const sendMessage = useCallback(
-    async (content: string) => {
+    async (content: string, options?: { modelConsentConfirmed?: boolean }) => {
       const trimmed = content.trim();
       const activeSessionId = snapshot?.activeSessionId;
       if (!trimmed || !activeSessionId) {
@@ -485,7 +618,13 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       if (!activeProjectId) {
         return;
       }
-      const result = await workspaceApi.sendMessage(activeSessionId, activeProjectId, trimmed);
+      const consent = options?.modelConsentConfirmed ?? modelConsentConfirmed;
+      const result = await workspaceApi.sendMessage(
+        activeSessionId,
+        activeProjectId,
+        trimmed,
+        consent ? { modelConsentConfirmed: true } : undefined
+      );
       setSnapshot((current) =>
         current
           ? {
@@ -520,7 +659,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
           : current
       );
     },
-    [snapshot?.activeProjectId, snapshot?.activeSessionId]
+    [modelConsentConfirmed, snapshot?.activeProjectId, snapshot?.activeSessionId]
   );
 
   const openFile = useCallback(
@@ -701,7 +840,14 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       searchOpen,
       searchQuery,
       searchResults,
+      indexFallbackNotice,
+      modelConsentConfirmed,
+      taskReport,
+      reportLoading,
+      reportError,
       importProject,
+      dismissIndexFallbackNotice,
+      confirmModelConsent,
       selectProject,
       selectSession,
       createSession,
@@ -709,6 +855,7 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       openFile,
       closeFile,
       setActivePanel,
+      loadReport,
       setSearchOpen,
       setSearchQuery,
       runSearch,
@@ -726,13 +873,21 @@ export function WorkspaceProvider({ children }: PropsWithChildren) {
       searchOpen,
       searchQuery,
       searchResults,
+      indexFallbackNotice,
+      modelConsentConfirmed,
+      taskReport,
+      reportLoading,
+      reportError,
       importProject,
+      dismissIndexFallbackNotice,
+      confirmModelConsent,
       selectProject,
       selectSession,
       createSession,
       sendMessage,
       openFile,
       closeFile,
+      loadReport,
       runSearch,
       controlTask,
       decideChange,
