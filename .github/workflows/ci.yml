@@ -18,3 +18,23 @@ jobs:
       - run: npm ci
       - run: npm run check
       - run: npm run build
+      - name: Verify dual build artifacts and npm start /api/health
+        run: |
+          set -euo pipefail
+          test -f dist-backend/backend/src/server.js
+          test -f dist/index.html
+          TMP_DIR="$(mktemp -d)"
+          HOST=127.0.0.1 PORT=18931 MOCK_MODE=true DATABASE_PATH="$TMP_DIR/app.sqlite" WORKSPACES_ROOT="$TMP_DIR/ws" npm start >"$TMP_DIR/server.log" 2>&1 &
+          SERVER_PID=$!
+          trap 'kill "$SERVER_PID" 2>/dev/null || true; rm -rf "$TMP_DIR"' EXIT
+          for i in $(seq 1 30); do
+            if RESP="$(curl -fsS http://127.0.0.1:18931/api/health 2>/dev/null)"; then
+              echo "Health response: $RESP"
+              echo "$RESP" | grep -q '"status":"ok"'
+              exit 0
+            fi
+            sleep 0.5
+          done
+          cat "$TMP_DIR/server.log" || true
+          echo "Server health probe timed out" >&2
+          exit 1
